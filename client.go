@@ -1255,20 +1255,27 @@ func (client *Client) rebalancePool(forceFullProbe bool) {
 		}
 		target, reason := selectHostTarget(curAddr, views, &client.hostSwitch, time.Now())
 		if target == "" {
-			client.mu.Unlock()
-			return
-		}
-		switchReason = reason
-		for _, v := range views {
-			if v.Address == curAddr {
-				switchFromScore = v.Score
+			// 当前主机已经最快时仍需继续走后续收敛流程：池内可能残留切换过程中
+			// 保留下来的其他主机连接，不清理会让轮询请求偶发落到慢主机。
+			if reason != "current-fastest" || curAddr == "" {
+				client.mu.Unlock()
+				return
 			}
-			if v.Address == target {
-				switchToScore = v.Score
+			fastest = curAddr
+			fastestLat = latByAddr[curAddr]
+		} else {
+			switchReason = reason
+			for _, v := range views {
+				if v.Address == curAddr {
+					switchFromScore = v.Score
+				}
+				if v.Address == target {
+					switchToScore = v.Score
+				}
 			}
+			fastest = target
+			fastestLat = latByAddr[target]
 		}
-		fastest = target
-		fastestLat = latByAddr[target]
 		client.mu.Unlock()
 	} else {
 		// 健康节点优先选出最快者；全部可达节点均被降权时再回退到任意最快可达节点兜底。
@@ -1434,6 +1441,8 @@ func (client *Client) rebalancePool(forceFullProbe bool) {
 		client.hostSwitch.streak = 0
 	}
 	client.mu.Unlock()
+	// 连接池已经换到新连接/新主机：旧连接触发的熔断不应继续拦截新池请求。
+	client.resetGuards()
 	if client.mode == clientModeMacMain && client.opt.OnHostSwitch != nil && curAddr != "" && curAddr != fastest {
 		client.opt.OnHostSwitch(HostSwitchEvent{
 			From:      curAddr,
