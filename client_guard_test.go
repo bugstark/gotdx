@@ -49,6 +49,21 @@ func TestCircuitBreakerStateMachine(t *testing.T) {
 	}
 }
 
+func TestResetGuardsClosesOpenBreakers(t *testing.T) {
+	c := New(WithPoolSize(1))
+	br := c.guardFor(proto.KMSG_MACSYMBOLBARS)
+	br.failThreshold = 1
+	br.afterFailure()
+	if br.before() {
+		t.Fatal("熔断器应已打开")
+	}
+
+	c.resetGuards()
+	if !br.before() {
+		t.Fatal("主机/连接池切换后熔断器应重置为关闭")
+	}
+}
+
 // TestCircuitBreakerHalfOpenFailureReopens 覆盖半开试探失败重新打开。
 func TestCircuitBreakerHalfOpenFailureReopens(t *testing.T) {
 	br := newCircuitBreaker(1, 30*time.Millisecond)

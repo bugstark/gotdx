@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"sync"
+	"time"
 
 	"github.com/bensema/gotdx/proto"
 	"github.com/bensema/gotdx/types"
@@ -198,6 +199,7 @@ func isEmptyReply(v any) bool {
 // 为 `nil`）。
 func (client *Client) executeOnce[T any](protocol proto.Protocol[T]) (T, string, error) {
 	var zero T
+	started := time.Now()
 	pc, err := client.acquire()
 	if err != nil {
 		return zero, "", err
@@ -207,14 +209,17 @@ func (client *Client) executeOnce[T any](protocol proto.Protocol[T]) (T, string,
 	if err == nil {
 		err = protocol.ParseResponse(header, payload)
 	}
+	elapsed := time.Since(started)
 	if err != nil {
 		// 收发或解析失败后该连接帧边界不可信，销毁并交后台补建。
 		client.discard(pc)
 		pc.mu.Unlock()
+		client.noteHostRequest(pc.addr, elapsed, err)
 		return zero, "", err
 	}
 	pc.mu.Unlock()
 	client.release(pc)
+	client.noteHostRequest(pc.addr, elapsed, nil)
 	return protocol.Response(), pc.addr, nil
 }
 

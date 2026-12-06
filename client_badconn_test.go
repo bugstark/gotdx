@@ -219,3 +219,23 @@ func TestExchangeTimeoutDiscardsConn(t *testing.T) {
 		t.Fatal("connection must be discarded after read timeout")
 	}
 }
+
+func TestProbeMACBusinessHonorsProbeTimeout(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	go func() {
+		_, _ = io.Copy(io.Discard, serverConn)
+	}()
+
+	client := newClientWithOptions(applyOptions(), clientModeMacMain)
+	started := time.Now()
+	if err := client.probeMACBusiness(clientConn, 50*time.Millisecond); err == nil {
+		t.Fatal("expected probe timeout")
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("probe timeout not honored, took %v", elapsed)
+	}
+}

@@ -117,6 +117,32 @@ func (b *circuitBreaker) afterFailure() {
 	}
 }
 
+// reset 关闭熔断并清空失败计数；用于连接池已经切换到新主机后，
+// 避免旧主机触发的冷却继续拦截新主机请求。
+func (b *circuitBreaker) reset() {
+	b.mu.Lock()
+	b.state = circuitClosed
+	b.failures = 0
+	b.openedAt = time.Time{}
+	b.mu.Unlock()
+}
+
+// resetGuards 重置所有命令码的熔断状态。主机或整池切换后调用。
+func (client *Client) resetGuards() {
+	if client == nil {
+		return
+	}
+	client.guardMu.Lock()
+	guards := make([]*circuitBreaker, 0, len(client.guards))
+	for _, guard := range client.guards {
+		guards = append(guards, guard)
+	}
+	client.guardMu.Unlock()
+	for _, guard := range guards {
+		guard.reset()
+	}
+}
+
 // guardFor 返回指定协议命令码对应的熔断器，按命令码惰性分桶，互斥保护。
 func (client *Client) guardFor(method uint16) *circuitBreaker {
 	client.guardMu.Lock()

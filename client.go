@@ -116,6 +116,7 @@ type Client struct {
 	macHeartbeatFailures int                        // MAC 心跳连续协议失败次数；池锁保护
 	rebalanceMu          sync.Mutex                 // 重平衡串行锁：避免定时 tick 与全空后台修复并发重建连接
 	rebalanceTick        int                        // 重平衡执行计数，每 5 次触发一次全量探活刷新可达集
+	lastSlowRebalanceAt  time.Time                  // 慢请求触发重平衡的最近时间，避免持续慢流量拉起探活风暴；池锁保护
 	guardMu              sync.Mutex                 // 熔断桶锁：保护命令码到熔断器的惰性分桶
 	guards               map[uint16]*circuitBreaker // 各命令码的熔断器，`execute` 统一挂载
 	flights              *flightGroup               // 防击穿合并器：同参数请求合并为一次网络请求
@@ -129,6 +130,37 @@ type pooledConn struct {
 	addr       string     // 实际连通的 `host:port` 地址
 	hello      any        // 建连时模式握手的应答，仅建池返回首个应答时使用
 	lastUsedAt time.Time  // 最近一次被业务请求借出的时间，供心跳跳过近期活跃连接；池锁保护
+}
+
+// PoolStats 是连接池的物理状态快照。
+type PoolStats struct {
+	Size      int
+	Idle      int
+	InUse     int
+	Addresses []string
+}
+
+// PoolStats 返回当前物理连接池快照；空闲连接与借出连接分别统计。
+func (client *Client) PoolStats() PoolStats {
+	if client == nil {
+		return PoolStats{}
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	stats := PoolStats{
+		Size:  client.opt.PoolSize,
+		Idle:  len(client.pool),
+		InUse: client.inUse,
+	}
+	seen := make(map[string]struct{}, len(client.pool))
+	for _, pc := range client.pool {
+		if _, ok := seen[pc.addr]; ok {
+			continue
+		}
+		seen[pc.addr] = struct{}{}
+		stats.Addresses = append(stats.Addresses, pc.addr)
+	}
+	return stats
 }
 
 // fastPathConnRes 为建池快路径单条并发建连结果：连接、握手应答、错误与本次拨号+握手
@@ -1216,24 +1248,34 @@ func (client *Client) rebalancePool(forceFullProbe bool) {
 			if degraded[r.address] {
 				view.Reachable = false
 			}
+			if slowMarked[r.address] {
+				view.Slow = true
+			}
 			views = append(views, view)
 		}
 		target, reason := selectHostTarget(curAddr, views, &client.hostSwitch, time.Now())
 		if target == "" {
-			client.mu.Unlock()
-			return
-		}
-		switchReason = reason
-		for _, v := range views {
-			if v.Address == curAddr {
-				switchFromScore = v.Score
+			// 当前主机已经最快时仍需继续走后续收敛流程：池内可能残留切换过程中
+			// 保留下来的其他主机连接，不清理会让轮询请求偶发落到慢主机。
+			if reason != "current-fastest" || curAddr == "" {
+				client.mu.Unlock()
+				return
 			}
-			if v.Address == target {
-				switchToScore = v.Score
+			fastest = curAddr
+			fastestLat = latByAddr[curAddr]
+		} else {
+			switchReason = reason
+			for _, v := range views {
+				if v.Address == curAddr {
+					switchFromScore = v.Score
+				}
+				if v.Address == target {
+					switchToScore = v.Score
+				}
 			}
+			fastest = target
+			fastestLat = latByAddr[target]
 		}
-		fastest = target
-		fastestLat = latByAddr[target]
 		client.mu.Unlock()
 	} else {
 		// 健康节点优先选出最快者；全部可达节点均被降权时再回退到任意最快可达节点兜底。
@@ -1399,6 +1441,8 @@ func (client *Client) rebalancePool(forceFullProbe bool) {
 		client.hostSwitch.streak = 0
 	}
 	client.mu.Unlock()
+	// 连接池已经换到新连接/新主机：旧连接触发的熔断不应继续拦截新池请求。
+	client.resetGuards()
 	if client.mode == clientModeMacMain && client.opt.OnHostSwitch != nil && curAddr != "" && curAddr != fastest {
 		client.opt.OnHostSwitch(HostSwitchEvent{
 			From:      curAddr,
@@ -1966,7 +2010,7 @@ func (client *Client) probeReachable(addresses []string, timeout time.Duration) 
 			if hErr == nil && client.mode == clientModeMacMain {
 				// MAC 没有可用的协议握手，不能以 TCP 拨号成功代表业务可用；
 				// 用一次真实 K 线请求把候选节点的业务耗时计入排序。
-				hErr = client.probeMACBusiness(conn)
+				hErr = client.probeMACBusiness(conn, timeout)
 			}
 			_ = conn.Close()
 			if hErr != nil {
@@ -2006,7 +2050,7 @@ func (client *Client) probeReachable(addresses []string, timeout time.Duration) 
 // probeMACBusiness 在候选连接上执行一次真实 MAC K 线请求，作为 MAC 主机的业务探活。
 // 只测 K 线可用性与耗时，不参与请求计数/熔断；用于 rebalance 选路，避免仅凭 TCP 拨号
 // 把“连接快、K线慢”的节点排到前面。
-func (client *Client) probeMACBusiness(conn net.Conn) error {
+func (client *Client) probeMACBusiness(conn net.Conn, timeout time.Duration) error {
 	protocol := proto.NewMACSymbolBars(&proto.MACSymbolBarsRequest{
 		Market: uint16(types.MarketSH),
 		Code:   makeMACCode22Client("600519"),
@@ -2015,7 +2059,7 @@ func (client *Client) probeMACBusiness(conn net.Conn) error {
 		Count:  360,
 		Adjust: types.AdjustQFQ,
 	})
-	header, payload, err := client.exchange(conn, protocol)
+	header, payload, err := client.exchangeWithTimeout(conn, protocol, timeout)
 	if err != nil {
 		return err
 	}
