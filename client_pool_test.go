@@ -355,6 +355,57 @@ func TestHeartbeatDiscardsStaleConn(t *testing.T) {
 	}
 }
 
+// TestHeartbeatRebuildsAfterLastConnectionDropped 验证心跳丢掉最后一条连接后，
+// 补建循环仍会把池恢复到至少一条可用连接，不会让池永久归零。
+func TestHeartbeatRebuildsAfterLastConnectionDropped(t *testing.T) {
+	addr, stop := fakeTDXServer(t, 0)
+	defer stop()
+
+	c := New(WithTCPAddress(addr), WithTimeoutSec(5), WithTCPAddressPool(), WithPoolSize(1))
+	if _, err := c.Connect(); err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	defer c.Disconnect()
+
+	c.mu.Lock()
+	pc := c.pool[0]
+	c.mu.Unlock()
+	_ = pc.conn.Close()
+	c.heartbeatPool()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		stats := c.PoolStats()
+		if stats.Idle+stats.InUse >= 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pool did not recover at least one live connection")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func TestPoolStatsReportsPhysicalState(t *testing.T) {
+	c := New(WithPoolSize(3))
+	c.mu.Lock()
+	c.pool = []*pooledConn{
+		{addr: "a:7709"},
+		{addr: "a:7709"},
+		{addr: "b:7709"},
+	}
+	c.inUse = 1
+	c.mu.Unlock()
+
+	stats := c.PoolStats()
+	if stats.Size != 3 || stats.Idle != 3 || stats.InUse != 1 {
+		t.Fatalf("unexpected pool stats: %+v", stats)
+	}
+	if len(stats.Addresses) != 2 {
+		t.Fatalf("addresses must be unique, got %v", stats.Addresses)
+	}
+}
+
 // TestPoolAcquireRemovesReleaseRestores 验证借还语义：借出即移出池（池内减少、
 // 借出计数增加），归还后回池（池内恢复、借出计数归零），容量（池内+借出）守恒。
 // 该语义保证在途连接不参与心跳巡检与重平衡切换，避免切换误关在途连接。

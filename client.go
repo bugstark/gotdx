@@ -132,6 +132,37 @@ type pooledConn struct {
 	lastUsedAt time.Time  // 最近一次被业务请求借出的时间，供心跳跳过近期活跃连接；池锁保护
 }
 
+// PoolStats 是连接池的物理状态快照。
+type PoolStats struct {
+	Size      int
+	Idle      int
+	InUse     int
+	Addresses []string
+}
+
+// PoolStats 返回当前物理连接池快照；空闲连接与借出连接分别统计。
+func (client *Client) PoolStats() PoolStats {
+	if client == nil {
+		return PoolStats{}
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	stats := PoolStats{
+		Size:  client.opt.PoolSize,
+		Idle:  len(client.pool),
+		InUse: client.inUse,
+	}
+	seen := make(map[string]struct{}, len(client.pool))
+	for _, pc := range client.pool {
+		if _, ok := seen[pc.addr]; ok {
+			continue
+		}
+		seen[pc.addr] = struct{}{}
+		stats.Addresses = append(stats.Addresses, pc.addr)
+	}
+	return stats
+}
+
 // fastPathConnRes 为建池快路径单条并发建连结果：连接、握手应答、错误与本次拨号+握手
 // 总耗时；耗时用于候选排序与后台预比较，不参与公开 API。
 type fastPathConnRes struct {
