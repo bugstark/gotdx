@@ -158,6 +158,18 @@ func (obj *MACSymbolBars) ParseResponse(header *RespHeader, data []byte) error {
 	obj.reply.Start = binary.LittleEndian.Uint32(data[29:33])
 
 	pos := 33
+	listCount := int(obj.reply.Count)
+	if listCount > 0 {
+		// 首条只作为昨收基准，不进入结果列表。
+		listCount--
+	}
+	if maxBars := (len(data) - 33) / 36; listCount > maxBars {
+		// 服务端计数异常时不要按恶意/损坏值预分配超大切片。
+		listCount = maxBars
+	}
+	if listCount > 0 {
+		obj.reply.List = make([]MACSymbolBar, 0, listCount)
+	}
 	var preCloseRaw float64 // 滚动保存上一根收盘价，作为当前根的昨收价
 	for i := uint16(0); i < obj.reply.Count; i++ {
 		if pos+36 > len(data) {

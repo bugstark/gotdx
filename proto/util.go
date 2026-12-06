@@ -1,11 +1,10 @@
 package proto
 
 import (
-	"bytes"
 	"encoding/binary"
-	"io"
 	"math"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -15,20 +14,41 @@ import (
 	"golang.org/x/text/transform"
 )
 
+type gbkDecodeScratch struct {
+	decoder transform.Transformer
+	dst     []byte
+}
+
+var gbkDecodePool = sync.Pool{
+	New: func() any {
+		return &gbkDecodeScratch{
+			decoder: simplifiedchinese.GBK.NewDecoder(),
+			dst:     make([]byte, 0, 128),
+		}
+	},
+}
+
 // Utf8ToGbk 把服务端返回的 GBK 兼容 GB18030 字节流解码为 UTF-8 字符串，并清理填充与非法字符。
 //
 // 参数 `text` 为服务端原始 GBK 字节流；返回清理后的 UTF-8 字符串。
 // 函数名沿用历史命名，实际行为是 GBK 解码为 UTF-8；解码后删除空字节填充，剔除字段尾部半个
 // 汉字解码出的替换符，并去除首尾控制字符。
 func Utf8ToGbk(text []byte) string {
-
-	r := bytes.NewReader(text)
-
-	decoder := transform.NewReader(r, simplifiedchinese.GBK.NewDecoder()) // GB18030
-
-	content, _ := io.ReadAll(decoder)
-
-	result := strings.ReplaceAll(string(content), string([]byte{0x00}), "")
+	scratch := gbkDecodePool.Get().(*gbkDecodeScratch)
+	decoded, _, _ := transform.Append(scratch.decoder, scratch.dst[:0], text)
+	cleaned := decoded[:0]
+	for _, b := range decoded {
+		if b != 0 {
+			cleaned = append(cleaned, b)
+		}
+	}
+	result := string(cleaned)
+	if cap(decoded) > 8192 {
+		scratch.dst = make([]byte, 0, 128)
+	} else {
+		scratch.dst = decoded[:0]
+	}
+	gbkDecodePool.Put(scratch)
 	// 定长字段按字节截断时末字节可能是半个 GBK 字符，替换符只会出现在字段尾部。
 	result = strings.TrimRight(result, "\uFFFD")
 	return strings.TrimFunc(result, func(r rune) bool {
