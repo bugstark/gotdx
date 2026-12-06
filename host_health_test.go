@@ -171,3 +171,74 @@ func TestSelectHostTargetCurrentUnavailable(t *testing.T) {
 		t.Fatalf("target=%q reason=%q, want b:1/current-unavailable", got, reason)
 	}
 }
+
+func TestSelectHostTargetEmergencyOnCurrentSlow(t *testing.T) {
+	current := testHostView("a:1", 900*time.Millisecond, 5, true)
+	current.Slow = true
+	candidate := testHostView("b:1", 80*time.Millisecond, 1, true)
+	state := &hostSwitchState{lastSwitchAt: time.Now()}
+	if got, reason := selectHostTarget("a:1", []hostHealthView{current, candidate}, state, time.Now()); got != "b:1" || reason != "current-slow" {
+		t.Fatalf("target=%q reason=%q, want b:1/current-slow", got, reason)
+	}
+}
+
+func TestSelectHostTargetSlowRequiresClearAdvantage(t *testing.T) {
+	current := testHostView("a:1", 600*time.Millisecond, 5, true)
+	current.Slow = true
+	candidate := testHostView("b:1", 500*time.Millisecond, 1, true)
+	state := &hostSwitchState{}
+	if got, reason := selectHostTarget("a:1", []hostHealthView{current, candidate}, state, time.Now()); got != "" || reason == "current-slow" {
+		t.Fatalf("target=%q reason=%q, want no emergency switch", got, reason)
+	}
+}
+
+func TestRecordHostRequestMarksSlowAndRecovers(t *testing.T) {
+	client := newClientWithOptions(applyOptions(), clientModeMacMain)
+	addr := "mac-a:7709"
+
+	if slow := client.recordHostRequest(addr, 50*time.Millisecond, nil); slow {
+		t.Fatal("fast request must not mark host slow")
+	}
+	if slow := client.recordHostRequest(addr, 700*time.Millisecond, nil); !slow {
+		t.Fatal("slow request must mark host slow")
+	}
+	if !client.slow[addr] {
+		t.Fatal("slow marker must be retained after a slow request")
+	}
+
+	for i := 0; i < hostHealthSampleLimit; i++ {
+		client.recordHostRequest(addr, 20*time.Millisecond, nil)
+	}
+	client.mu.Lock()
+	view := client.hostHealthViewLocked(addr, true, 0)
+	slowMarked := client.slow[addr]
+	client.mu.Unlock()
+	if view.Slow || slowMarked {
+		t.Fatalf("host must recover after fast samples: view=%+v slow=%v", view, slowMarked)
+	}
+}
+
+func TestFailoverActiveHostMarksFailureBeforeSocketReturns(t *testing.T) {
+	client := newClientWithOptions(applyOptions(
+		WithMacTCPAddress("127.0.0.1:1"),
+		WithMacTCPAddressPool("127.0.0.1:2"),
+		WithTimeoutSec(1),
+	), clientModeMacMain)
+	addr := client.opt.TCPAddress
+	client.pool = []*pooledConn{{addr: addr}}
+	client.lastReachable = []string{addr}
+
+	client.FailoverActiveHost()
+
+	client.mu.Lock()
+	health := client.hostHealth[addr]
+	slow := client.slow[addr]
+	failures := 0
+	if health != nil {
+		failures = health.failureStreak
+	}
+	client.mu.Unlock()
+	if !slow || failures == 0 {
+		t.Fatalf("active host must be marked failed immediately, slow=%v failures=%d", slow, failures)
+	}
+}

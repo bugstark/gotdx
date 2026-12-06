@@ -8,11 +8,13 @@ import (
 
 // HostHealth 是一组可测试的 MAC 主机业务健康参数。
 //
-// 采样周期由 rebalance tick 决定：健康状态默认 1 分钟一轮，慢连接状态 15 秒一轮。
-// 每个候选在每轮探活中执行一次真实 MACSymbolBars，因此：
-//   - 默认情况下前 3 轮积累最少 3 个样本，之后再连续 3 轮确认，约 5 分钟完成切换；
-//   - 慢连接触发 15 秒重平衡时，最快约 75 秒完成；
-//   - 切换后有 10 分钟冷却，避免来回抖动。
+// 分数由两类真实样本共同构成：
+//   - 每次 MAC 业务请求的实际耗时（quote/minute/kline/盘口等）直接进入当前主机；
+//   - 每轮重平衡对全部候选执行一次真实 MACSymbolBars 探活。
+//
+// 当前主机出现明确慢样本或连续失败时走紧急切换：候选只需一个探活样本且明显更快
+// 即可立即迁出，不再等待多轮确认或 10 分钟冷却。正常的小幅差异仍走保守的滞回路径，
+// 避免在相邻主机之间来回抖动。
 const (
 	hostHealthSampleLimit    = 32
 	hostHealthMinSamples     = 3
@@ -25,6 +27,18 @@ const (
 	// 当前 host 连续业务失败达到该次数时走紧急切换：跳过 3 轮确认和冷却，
 	// 避免慢 host 继续服务用户。正常慢速优化仍走上面的滞回策略。
 	hostSwitchEmergencyFailures = 2
+	// 真实行情请求的慢样本阈值。探活只能代表后台 K 线请求，用户点开股票时
+	// quote/minute/kline 的尾部延迟必须直接进入健康评分，否则慢主机仍会被
+	// lastDataAddr 持续粘住。
+	hostRequestSlowLatency = 500 * time.Millisecond
+	hostRequestSlowEWMA    = 400 * time.Millisecond
+	// 紧急切换要求候选比当前快 30% 以上；避免两台同样慢的主机之间来回抖动。
+	hostSwitchLatencyHysteresis = 0.70
+	// 紧急路径允许只有一次探活样本的候选参与：当前主机已明确变慢时，
+	// 继续等待 3 个样本会额外浪费约两轮探活时间。
+	hostSwitchEmergencySamples = 1
+	// 持续慢请求时最多每秒触发一次后台重平衡，避免并发长尾把探活打成风暴。
+	hostSlowRebalanceMinGap = time.Second
 )
 
 // HostSwitchEvent 描述一次已经完成的 MAC 主机切换。
@@ -53,6 +67,7 @@ type hostHealthView struct {
 	P95       time.Duration
 	Failures  int
 	Score     time.Duration
+	Slow      bool
 }
 
 // hostSwitchState 保存连续确认与冷却状态。
@@ -117,6 +132,7 @@ func (h *hostHealth) view(address string, reachable bool, fallback time.Duration
 			v.Score += time.Duration(v.Failures) * hostFailurePenalty
 		}
 	}
+	v.Slow = v.EWMA >= hostRequestSlowEWMA
 	return v
 }
 
@@ -127,10 +143,27 @@ func selectHostTarget(current string, views []hostHealthView, state *hostSwitchS
 	if state == nil {
 		return "", "nil-state"
 	}
+
+	var currentView *hostHealthView
+	for i := range views {
+		if views[i].Address == current {
+			currentView = &views[i]
+			break
+		}
+	}
+	currentUnavailable := current == "" || currentView == nil || !currentView.Reachable
+	emergency := currentUnavailable ||
+		currentView.Failures >= hostSwitchEmergencyFailures ||
+		currentView.Slow
+	minSamples := hostHealthMinSamples
+	if emergency {
+		minSamples = hostSwitchEmergencySamples
+	}
+
 	var best *hostHealthView
 	for i := range views {
 		v := &views[i]
-		if !v.Reachable || v.Samples < hostHealthMinSamples || v.Score <= 0 {
+		if !v.Reachable || v.Samples < minSamples || v.Score <= 0 {
 			continue
 		}
 		if best == nil || v.Score < best.Score || (v.Score == best.Score && v.Address < best.Address) {
@@ -142,14 +175,7 @@ func selectHostTarget(current string, views []hostHealthView, state *hostSwitchS
 		state.streak = 0
 		return "", "no-qualified-candidate"
 	}
-	var currentView *hostHealthView
-	for i := range views {
-		if views[i].Address == current {
-			currentView = &views[i]
-			break
-		}
-	}
-	if current == "" || currentView == nil || !currentView.Reachable {
+	if currentUnavailable {
 		state.candidate = ""
 		state.streak = 0
 		return best.Address, "current-unavailable"
@@ -164,6 +190,13 @@ func selectHostTarget(current string, views []hostHealthView, state *hostSwitchS
 		state.candidate = ""
 		state.streak = 0
 		return best.Address, "current-failing"
+	}
+	// 真实请求延迟已明确退化：候选明显更快时立即迁出，不再等 3 轮确认，
+	// 也不受 10 分钟切换冷却限制。相邻主机差距不足 30% 时继续走保守路径。
+	if currentView.Slow && float64(best.Score) < float64(currentView.Score)*hostSwitchLatencyHysteresis {
+		state.candidate = ""
+		state.streak = 0
+		return best.Address, "current-slow"
 	}
 	if !state.lastSwitchAt.IsZero() && now.Sub(state.lastSwitchAt) < hostSwitchCooldown {
 		state.candidate = ""
@@ -191,9 +224,9 @@ func selectHostTarget(current string, views []hostHealthView, state *hostSwitchS
 	return best.Address, "confirmed"
 }
 
-func (client *Client) recordHostSampleLocked(addr string, elapsed time.Duration) {
+func (client *Client) recordHostSampleLocked(addr string, elapsed time.Duration) bool {
 	if client == nil || addr == "" || elapsed <= 0 {
-		return
+		return false
 	}
 	if client.hostHealth == nil {
 		client.hostHealth = make(map[string]*hostHealth)
@@ -204,10 +237,17 @@ func (client *Client) recordHostSampleLocked(addr string, elapsed time.Duration)
 		client.hostHealth[addr] = h
 	}
 	h.record(elapsed)
-	// 业务成功说明该地址恢复；清掉失败触发的慢标记，让重平衡周期回到正常档。
-	if client.slow != nil {
+	slow := elapsed >= hostRequestSlowLatency || h.ewma >= hostRequestSlowEWMA
+	if slow {
+		if client.slow == nil {
+			client.slow = make(map[string]bool)
+		}
+		client.slow[addr] = true
+	} else if client.slow != nil {
+		// 只有真正恢复到阈值以内才清慢标记；单次探活成功不能覆盖用户请求的坏样本。
 		delete(client.slow, addr)
 	}
+	return slow
 }
 
 func (client *Client) recordHostFailureLocked(addr string) {
@@ -228,6 +268,63 @@ func (client *Client) recordHostFailureLocked(addr string) {
 		client.slow = make(map[string]bool)
 	}
 	client.slow[addr] = true
+}
+
+// recordHostRequest 把一次真实 MAC 行情请求耗时写入主机健康统计。
+// 返回值表示当前主机是否已进入慢状态，由调用方在锁外决定是否触发重平衡。
+func (client *Client) recordHostRequest(addr string, elapsed time.Duration, err error) bool {
+	if client == nil || addr == "" || !client.isMACMode() {
+		return false
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if err != nil {
+		client.recordHostFailureLocked(addr)
+		return true
+	}
+	return client.recordHostSampleLocked(addr, elapsed)
+}
+
+func (client *Client) noteHostRequest(addr string, elapsed time.Duration, err error) {
+	if client == nil {
+		return
+	}
+	if !client.recordHostRequest(addr, elapsed, err) {
+		return
+	}
+	client.mu.Lock()
+	now := time.Now()
+	if !client.lastSlowRebalanceAt.IsZero() && now.Sub(client.lastSlowRebalanceAt) < hostSlowRebalanceMinGap {
+		client.mu.Unlock()
+		return
+	}
+	client.lastSlowRebalanceAt = now
+	client.mu.Unlock()
+	// 不阻塞当前请求：慢主机已经造成一次长尾，重平衡只影响后续请求。
+	go client.rebalancePool(false)
+}
+
+// FailoverActiveHost 供上层在请求级超时（底层 socket 尚未返回）时立即上报主机失败。
+//
+// 这种情况下 executeOnce 还卡在 exchange 内，真实请求样本尚未回到健康统计；
+// 若只等 socket 兜底超时，上层重试会继续落回同一台慢主机。该方法同步执行一次
+// 全量探活，重试前完成选路；并发调用由 rebalanceMu 合并，只有第一轮会真正探测。
+func (client *Client) FailoverActiveHost() {
+	if client == nil || !client.isMACMode() {
+		return
+	}
+	client.mu.Lock()
+	addr := ""
+	if len(client.pool) > 0 {
+		addr = client.pool[0].addr
+	} else if client.lastAddr != "" {
+		addr = client.lastAddr
+	}
+	if addr != "" {
+		client.recordHostFailureLocked(addr)
+	}
+	client.mu.Unlock()
+	client.rebalancePool(true)
 }
 
 // hostHealthViewLocked 生成单个地址的健康视图；fallback 是本次 K 线探活的实测值。
@@ -251,7 +348,9 @@ func (client *Client) HostHealthSnapshot() []hostHealthView {
 	defer client.mu.Unlock()
 	result := make([]hostHealthView, 0, len(client.hostHealth))
 	for addr, h := range client.hostHealth {
-		result = append(result, h.view(addr, true, 0))
+		view := h.view(addr, true, 0)
+		view.Slow = view.Slow || client.slow[addr]
+		result = append(result, view)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Address < result[j].Address })
 	return result

@@ -116,6 +116,7 @@ type Client struct {
 	macHeartbeatFailures int                        // MAC 心跳连续协议失败次数；池锁保护
 	rebalanceMu          sync.Mutex                 // 重平衡串行锁：避免定时 tick 与全空后台修复并发重建连接
 	rebalanceTick        int                        // 重平衡执行计数，每 5 次触发一次全量探活刷新可达集
+	lastSlowRebalanceAt  time.Time                  // 慢请求触发重平衡的最近时间，避免持续慢流量拉起探活风暴；池锁保护
 	guardMu              sync.Mutex                 // 熔断桶锁：保护命令码到熔断器的惰性分桶
 	guards               map[uint16]*circuitBreaker // 各命令码的熔断器，`execute` 统一挂载
 	flights              *flightGroup               // 防击穿合并器：同参数请求合并为一次网络请求
@@ -1216,6 +1217,9 @@ func (client *Client) rebalancePool(forceFullProbe bool) {
 			if degraded[r.address] {
 				view.Reachable = false
 			}
+			if slowMarked[r.address] {
+				view.Slow = true
+			}
 			views = append(views, view)
 		}
 		target, reason := selectHostTarget(curAddr, views, &client.hostSwitch, time.Now())
@@ -1966,7 +1970,7 @@ func (client *Client) probeReachable(addresses []string, timeout time.Duration) 
 			if hErr == nil && client.mode == clientModeMacMain {
 				// MAC 没有可用的协议握手，不能以 TCP 拨号成功代表业务可用；
 				// 用一次真实 K 线请求把候选节点的业务耗时计入排序。
-				hErr = client.probeMACBusiness(conn)
+				hErr = client.probeMACBusiness(conn, timeout)
 			}
 			_ = conn.Close()
 			if hErr != nil {
@@ -2006,7 +2010,7 @@ func (client *Client) probeReachable(addresses []string, timeout time.Duration) 
 // probeMACBusiness 在候选连接上执行一次真实 MAC K 线请求，作为 MAC 主机的业务探活。
 // 只测 K 线可用性与耗时，不参与请求计数/熔断；用于 rebalance 选路，避免仅凭 TCP 拨号
 // 把“连接快、K线慢”的节点排到前面。
-func (client *Client) probeMACBusiness(conn net.Conn) error {
+func (client *Client) probeMACBusiness(conn net.Conn, timeout time.Duration) error {
 	protocol := proto.NewMACSymbolBars(&proto.MACSymbolBarsRequest{
 		Market: uint16(types.MarketSH),
 		Code:   makeMACCode22Client("600519"),
@@ -2015,7 +2019,7 @@ func (client *Client) probeMACBusiness(conn net.Conn) error {
 		Count:  360,
 		Adjust: types.AdjustQFQ,
 	})
-	header, payload, err := client.exchange(conn, protocol)
+	header, payload, err := client.exchangeWithTimeout(conn, protocol, timeout)
 	if err != nil {
 		return err
 	}

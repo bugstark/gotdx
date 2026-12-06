@@ -73,6 +73,51 @@ func TestClientExecuteGenericMethod(t *testing.T) {
 	}
 }
 
+func TestMACExecuteRecordsActualRequestLatency(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+
+	client := newClientWithOptions(applyOptions(WithTimeoutSec(1)), clientModeMacMain)
+	addr := "mac-a:7709"
+	client.pool = []*pooledConn{{conn: clientConn, addr: addr}}
+
+	serverDone := make(chan error, 1)
+	go func() {
+		request := make([]byte, 1)
+		if _, err := io.ReadFull(serverConn, request); err != nil {
+			serverDone <- err
+			return
+		}
+		_, err := serverConn.Write(append(fakeRespHeader(0, 0, 5), []byte("reply")...))
+		serverDone <- err
+	}()
+
+	reply, err := client.execute(&executeGenericMethodProtocol{})
+	if err != nil {
+		t.Fatalf("execute failed: %v", err)
+	}
+	if reply != "reply" {
+		t.Fatalf("unexpected reply: %q", reply)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("server failed: %v", err)
+	}
+
+	client.mu.Lock()
+	health := client.hostHealth[addr]
+	samples := 0
+	if health != nil {
+		samples = len(health.samples)
+	}
+	client.mu.Unlock()
+	if samples != 1 {
+		t.Fatalf("actual MAC request must be recorded once, got samples=%d", samples)
+	}
+}
+
 func TestMakeStocks(t *testing.T) {
 	stocks, err := makeStocks([]uint8{types.MarketSZ.Uint8(), types.MarketSH.Uint8()}, []string{"000001", "600000"})
 	if err != nil {
