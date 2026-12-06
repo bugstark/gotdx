@@ -216,6 +216,38 @@ func TestAcquireBeforeConnect(t *testing.T) {
 	}
 }
 
+func TestConnectIsIdempotentWhenAllConnectionsAreBorrowed(t *testing.T) {
+	c := &Client{mode: clientModeMacMain, inUse: 1}
+	if err := c.ConnectMAC(); err != nil {
+		t.Fatalf("池已建立但全部借出时 ConnectMAC 不应重复建池: %v", err)
+	}
+	if _, err := c.Connect(); err != nil {
+		t.Fatalf("池已建立但全部借出时 Connect 不应重复建池: %v", err)
+	}
+}
+
+func TestRefillPoolBulkFallsBackToConfiguredAddressWhenPoolEmpty(t *testing.T) {
+	addr, stop := fakeMACKlineServer(t, 0)
+	defer stop()
+	c := NewMAC(
+		WithMacTCPAddress(addr),
+		WithTimeoutSec(2),
+		WithPoolSize(2),
+	)
+	c.refillPoolBulk()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		stats := c.PoolStats()
+		if stats.Idle >= 2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("空池批量补建未回落到配置地址，stats=%+v", stats)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestRebalanceSwitchesToFastest 验证重平衡把连接池切换到当前最快的服务器：
 // 原最快地址不可达后，池内连接全部替换为指向可达地址的新连接。
 func TestRebalanceSwitchesToFastest(t *testing.T) {

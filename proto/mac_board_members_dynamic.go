@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sync"
 )
 
 // MACBoardMembersQuotesDynamic 按位图声明的指标位查询板块成分股动态字段报价。
@@ -362,11 +363,17 @@ func decodeMACDynamicValue(format string, raw []byte) any {
 	}
 }
 
+var activeMACDynamicFieldsCache sync.Map // map[[20]byte][]MACDynamicFieldDef
+
 // activeMACDynamicFields 扫描位图并收集所有置位对应的字段定义；未登记的位生成占位定义，
 // 保证未知位不被静默丢弃。
 //
 // 参数 `bitmap` 为 20 字节指标位图（共 160 位）；返回值按位号从小到大排列的激活字段定义列表。
+// 返回值按位图缓存并被并发请求共享，调用方不得修改切片或其内部字段。
 func activeMACDynamicFields(bitmap [20]byte) []MACDynamicFieldDef {
+	if cached, ok := activeMACDynamicFieldsCache.Load(bitmap); ok {
+		return cached.([]MACDynamicFieldDef)
+	}
 	fields := make([]MACDynamicFieldDef, 0)
 	for bit := 0; bit < len(bitmap)*8; bit++ {
 		// 位号除以 8 定位字节，对 8 取余定位字节内位；掩码为对应位的左移结果，位为 0 则跳过。
@@ -384,5 +391,6 @@ func activeMACDynamicFields(bitmap [20]byte) []MACDynamicFieldDef {
 		}
 		fields = append(fields, fieldDef)
 	}
+	activeMACDynamicFieldsCache.Store(bitmap, fields)
 	return fields
 }

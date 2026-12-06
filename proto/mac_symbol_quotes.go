@@ -120,6 +120,13 @@ func (obj *MACSymbolQuotes) ParseResponse(header *RespHeader, data []byte) error
 	// 记录长度随激活字段数动态变化：68 字节身份区加每字段 4 字节数值区。
 	rowLength := 68 + len(obj.reply.ActiveFields)*4
 	pos := 26
+	listCount := int(obj.reply.Count)
+	if maxRows := (len(data) - 26) / rowLength; listCount > maxRows {
+		listCount = maxRows
+	}
+	if listCount > 0 {
+		obj.reply.Stocks = make([]MACSymbolQuoteItem, 0, listCount)
+	}
 	for i := uint16(0); i < obj.reply.Count; i++ {
 		if pos+rowLength > len(data) {
 			return fmt.Errorf("invalid mac symbol quote item %d", i)

@@ -1093,9 +1093,16 @@ func (client *Client) refillPoolBulk() {
 	known := ""
 	if len(client.pool) > 0 {
 		known = client.pool[0].addr
+	} else if len(client.lastReachable) > 0 {
+		known = client.lastReachable[0]
 	}
 	need := client.opt.PoolSize - len(client.pool) - client.inUse
 	client.mu.Unlock()
+	if known == "" {
+		if addresses := client.addresses(); len(addresses) > 0 {
+			known = addresses[0]
+		}
+	}
 	if known == "" || need <= 0 {
 		return
 	}
@@ -1664,8 +1671,8 @@ func (client *Client) Connect() (*proto.Hello1Reply, error) {
 	if client.closed {
 		return nil, errors.New("client closed")
 	}
-	// 幂等：已有池直接复用，避免重复拨号。
-	if len(client.pool) > 0 {
+	// 幂等：存在空闲连接或仍有借出连接，都说明池已经建立。
+	if len(client.pool) > 0 || client.inUse > 0 {
 		return nil, nil
 	}
 	reply, err := client.buildPoolLocked()

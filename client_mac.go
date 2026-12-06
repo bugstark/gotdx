@@ -58,8 +58,9 @@ func (client *Client) ConnectMAC() error {
 	if client.closed {
 		return errors.New("client closed")
 	}
-	// 幂等：已有池直接复用。
-	if len(client.pool) > 0 {
+	// 幂等：存在空闲连接或仍有借出连接，都说明池已经建立。
+	// 只看 len(pool) 会在池被全部借满时误判为未连接并重复建池。
+	if len(client.pool) > 0 || client.inUse > 0 {
 		return nil
 	}
 	_, err := client.buildPoolLocked()
@@ -946,7 +947,7 @@ func (client *Client) MACSymbolBars(market uint8, code string, period uint16, ti
 		return nil, err
 	}
 
-	result := make([]proto.MACSymbolBar, 0)
+	var result []proto.MACSymbolBar
 	currentStart := start
 	remaining := count
 	for remaining > 0 {
@@ -961,7 +962,19 @@ func (client *Client) MACSymbolBars(market uint8, code string, period uint16, ti
 		if len(reply.List) == 0 {
 			break
 		}
-		result = append(result, reply.List...)
+		if result == nil && remaining <= uint32(pageSize) {
+			// 单页是绝大多数调用：直接接管解析结果，避免把整张 K 线表再复制一次。
+			result = reply.List
+		} else {
+			if result == nil {
+				initialCap := count
+				if initialCap > 4096 {
+					initialCap = 4096
+				}
+				result = make([]proto.MACSymbolBar, 0, initialCap)
+			}
+			result = append(result, reply.List...)
+		}
 		if uint32(len(reply.List)) < uint32(pageSize) {
 			break
 		}

@@ -1,6 +1,9 @@
 package proto
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestUtf8ToGbkTruncatedName 覆盖固定宽度名称字段按字节截断的场景：
 // 服务器在 16 字节 GBK 字段内截断名称，末字节是半个汉字，`Utf8ToGbk` 不应透出 U+FFFD。
@@ -35,4 +38,14 @@ func TestUtf8ToGbkTruncatedName(t *testing.T) {
 			t.Fatalf("Utf8ToGbk() = %q, want %q", got, "example")
 		}
 	})
+}
+
+func TestUtf8ToGbkLongInputDoesNotPoisonPooledScratch(t *testing.T) {
+	long := strings.Repeat("example", 2000)
+	if got := Utf8ToGbk([]byte(long)); got != long {
+		t.Fatalf("长文本解码不一致: got %d bytes want %d", len(got), len(long))
+	}
+	if got := Utf8ToGbk([]byte("short")); got != "short" {
+		t.Fatalf("长文本之后复用缓冲区污染了短文本: %q", got)
+	}
 }
